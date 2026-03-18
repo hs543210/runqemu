@@ -1,0 +1,208 @@
+#!/bin/bash
+#set -x  # verbose
+#set -e  # exit if anything fails w' non-zero
+set -u  # treat unset vars as errors
+
+# Config vars
+RUNAS="mhs"
+BRIDGE_NAME="br0"
+TAP_DEVICE="tap0"
+NET_INTERFACE="eno1"
+HUGE_PAGES_COUNT=6144
+VM_MEMORY="6144M"
+CPU_PINS="2"
+QEMU_CONFIG="base.cfg"
+GUEST_CONFIG="win11.cfg"
+VM_UUID="99b4c411-e9ab-4deb-a630-921f3ec80cc1"
+VM_MAC="52:54:3f:80:45:5b"
+
+# Parse opts
+while getopts ":b:t:n:p:m:c:f:u:a:" opt; do
+    case ${opt} in
+        b) BRIDGE_NAME=$OPTARG ;;
+        t) TAP_DEVICE=$OPTARG ;;
+        n) NET_INTERFACE=$OPTARG ;;
+        p) HUGE_PAGES_COUNT=$OPTARG ;;
+        m) VM_MEMORY=$OPTARG ;;
+        c) CPU_PINS=$OPTARG ;;
+        f) QEMU_CONFIG=$OPTARG ;;
+        u) VM_UUID=$OPTARG ;;
+        a) VM_MAC=$OPTARG ;;
+        *) echo "Usage: $0 [-b bridge] [-t tap] [-n net] [-p hugepages] [-m memory] [-c cpu] [-f config] [-u uuid] [-a mac]"; exit 1 ;;
+    esac
+done
+
+# Check for VM statefile
+check_for_vmstate() {
+    [[ -f "vmstate.lzop" ]] && read -p "Resume from vmstate.lzop? [y/N] " -n 1 -r && echo && [[ $REPLY =~ ^[Yy]$ ]]
+}
+
+# Setup network
+setup_network() {
+    nmcli con add type bridge ifname "$BRIDGE_NAME" || true
+    nmcli con add type bridge-slave ifname "$NET_INTERFACE" master "$BRIDGE_NAME" || true
+    nmcli con up bridge-"$BRIDGE_NAME" || true
+    nmcli con add type tun ifname tap0 con-name tap0-connection mode tap owner 1000
+    nmcli con mod tap0-connection ipv4.method disabled ipv6.method ignore
+    nmcli con add type bridge-slave ifname tap0 con-name tap0-bridge-slave master br0
+#    ip tuntap add dev tap0 mode tap user mhs || true
+#    ip link set tap0 master br0 up
+    nmcli connection up "$BRIDGE_NAME" "$TAP_DEVICE" || true
+}
+
+# Manage TPM
+manage_tpm() {
+    local tpm_dir="/tmp/win11tpm"
+    mkdir -p "$tpm_dir" 
+    pgrep win11tpm || swtpm socket --tpmstate dir="$tpm_dir" --ctrl type=unixio,path="$tpm_dir"/swtpm-sock --tpm2 --log level=20  >/dev/null 2>&1 &
+}
+
+# Configure system
+configure_system() {
+    if ! ip link show tap0 &>/dev/null; then
+        ip tuntap add dev tap0 mode tap user mhs
+    fi
+    ip link set tap0 up
+    ip link set tap0 master br0
+
+    mkdir -p "/dev/hugepages" || true
+    mount -t hugetlbfs hugetlbfs /dev/hugepages || true
+    echo $HUGE_PAGES_COUNT > /proc/sys/vm/nr_hugepages || true
+    chmod o+w /dev/hugepages
+
+    modprobe vhost_net || true
+    for cpu in $(echo $CPU_PINS | tr ',' ' '); do
+        [ -d "/sys/devices/system/cpu/cpu${cpu}" ] && echo performance > /sys/devices/system/cpu/cpu${cpu}/cpufreq/scaling_governor || echo "CPU $cpu not found."
+    done
+
+echo noop | tee /sys/block/sdb/queue/scheduler
+echo 1 | tee /sys/block/sdc/queue/discard_zeroes_data
+echo 1 | tee /sys/block/sdb/queue/discard_max_bytes
+echo 0 | tee /sys/block/sdb/queue/write_cache
+lvchange --writebehind -1 vg_raw/lv_raw00
+blockdev --setra 128 /dev/vg_raw/lv_raw00
+
+echo noop | tee /sys/block/sdc/queue/scheduler
+echo 1 | tee /sys/block/sdc/queue/discard_zeroes_data
+echo 1 | tee /sys/block/sdb/queue/discard_max_bytes
+echo 0 | tee /sys/block/sdb/queue/write_cache
+lvchange --writebehind -1 vg_raw/lv_raw01
+blockdev --setra 256 /dev/vg_raw/lv_raw01
+
+sysctl -w net.core.rmem_max=26214400
+sysctl -w net.core.wmem_max=26214400
+sysctl vm.swappiness=10
+sysctl vm.dirty_ratio=20
+sysctl vm.dirty_background_ratio=10
+sysctl vm.stat_interval=120
+sysctl -w kernel.watchdog=0
+#echo never > /sys/kernel/mm/transparent_hugepage/enabled
+echo 0 > /sys/bus/workqueue/devices/writeback/numa
+
+# Scheduler tuning
+	if ! mount | grep -q 'debugfs on /sys/kernel/debug '; then
+	mount -t debugfs none /sys/kernel/debug -o mode=755
+	fi
+	echo 3000000 > /sys/kernel/debug/sched/migration_cost_ns || true
+#	echo 2000000 > /sys/kernel/debug/sched/wakeup_granularity_ns || true
+#	echo 10000000 > /sys/kernel/debug/sched/latency_ns || true
+	echo never > /sys/kernel/mm/transparent_hugepage/enabled || true
+
+# Cgroup v2 tuning
+	if ! grep -q 'cgroup2' /proc/mounts; then
+	mount -t cgroup2 none /sys/fs/cgroup || echo "Failed to mount cgroup v2"
+	fi
+
+	echo "+cpuset +cpu +memory" > /sys/fs/cgroup/cgroup.subtree_control || echo "Failed to enable cgroup controllers"
+	mkdir -p /sys/fs/cgroup/vm-group || echo "Failed to create vm-group directory"
+	echo 100 > /sys/fs/cgroup/vm-group/cpu.weight || echo "Failed to set cpu weight"
+	echo "80000 100000" > /sys/fs/cgroup/vm-group/cpu.max || echo "Failed to set cpu.max" # 80000 is quota / 100000 is microseconds
+	echo "$CPU_PINS" > /sys/fs/cgroup/vm-group/cpuset.cpus || echo "Failed to set cpuset.cpus"
+# echo "max" > /sys/fs/cgroup/vm-group/memory.max # memory limit
+# echo 0 > /sys/fs/cgroup/vm-group/cpuset.mems # NUMA node 0
+}
+
+# Run QEMU
+run_qemu() {
+    local user_args=""
+    if [ $# -gt 0 ]; then
+        user_args="$1"
+    fi
+    cgexec -g cpuset,cpu,memory:vm-group taskset -ac "$CPU_PINS" /usr/bin/qemu-system-x86_64 \
+        -nodefaults -S -vga none -display none -bios none -boot strict=on \
+	-runas $RUNAS -uuid $VM_UUID -qmp unix:./qmp-sock,server,nowait -monitor stdio \
+        -smp 1,sockets=1,cores=1,threads=4,maxcpus=4 \
+	-cpu host,host-phys-bits=true,hv_ipi,hv_frequencies,hv_reenlightenment,hv_relaxed,hv_reset,hv_runtime,hv_spinlocks=0x1fff,hv_time,hv_tlbflush,hv_vapic,hv_stimer,hv_synic,hv_vapic,hv_vpindex,+abm,+aes,+avx,+avx2,+bmi1,+bmi2,+f16c,+fma,+fsgsbase,+lahf_lm,+movbe,+pdpe1gb,+popcnt,+rdrand,+rdtscp,+smep,+sse4.1,+sse4.2,+ssse3,+xsave,+vmx,+msr,+invtsc,+hypervisor,+hv-passthrough \
+	-readconfig $QEMU_CONFIG -readconfig $GUEST_CONFIG $user_args
+}
+
+#        -global ICH9-LPC.disable_s3=1 -global ICH9-LPC.disable_s4=1 -global isa-fdc.disable=on \
+#        -global usb-audio.disable=on -global usb-ehci.disable=on \
+
+#	-device qemu-xhci,id=my_usb1 -device usb-host,hostbus=1,hostport=9 \
+
+#-smp 1,sockets=1,cores=12,threads=1,maxcpus=12
+# Notes (don't remove):
+#	-incoming "exec: lzop -cd vmstate.lzop" \
+#       -smp 4,sockets=2,cores=2,threads=1 \
+#	-m 4096M \
+#	-object memory-backend-file,id=mem0,size=2048M,mem-path=/dev/hugepages,prealloc=on,share=on \
+#       -object memory-backend-file,id=mem1,size=2048M,mem-path=/dev/hugepages,prealloc=on,share=on \
+#       -numa node,nodeid=0,cpus=0-1,memdev=mem0 \
+#       -numa node,nodeid=1,cpus=2-3,memdev=mem1 \
+#	-d guest_errors \
+#-o preallocation=metadata for qemu-img
+#-o preallocation=falloc
+#-o extended_l2=on,cluster_size=2M
+#extended L2 always uses 32 sub-clusters, so cluster_size should be 32 times the filesystem cluster size (4k for NTFS created by the Windows installer)
+#	-cpu host,kvmclock,+invtsc,+abm,+aes,+avx,+avx2,+bmi1,+bmi2,+f16c,+fma,+fsgsbase,+lahf_lm,+movbe,+pdpe1gb,+popcnt,+rdrand,+rdtscp,+smep,+sse4.1,+sse4.2,+ssse3,+xsave,+msr,+vmx,+aes-ni \ #linux
+#        -cpu host,hv_ipi,hv_frequencies,hv_reenlightenment,hv_relaxed,hv_reset,hv_runtime,hv_spinlocks=0x1fff,hv_time,hv_tlbflush,hv_vapic,hv_stimer,hv_synic,hv_vapic,hv_vpindex,+abm,+aes,+avx,+avx2,+bmi1,+bmi2,+f16c,+fma,+fsgsbase,+lahf_lm,+movbe,+pdpe1gb,+popcnt,+rdrand,+rdtscp,+smep,+sse4.1,+sse4.2,+ssse3,+xsave,+vmx,+msr,+invtsc,+hypervisor,+hv-passthrough \ #windows
+#	-smp cpus=4,sockets=1,cores=4,threads=1 \ #smp/numa of any kind slows ovmf to a crawl
+#	-numa node,nodeid=0,cpus=0-3,memdev=mem0 \
+#hotplug cpu - qmp prompt:
+#{ "execute": "qmp_capabilities" }
+#{ "execute": "device_add", "arguments": { "driver": "host-x86_64-cpu", "id": "core1", "socket-id": 0, "core-id": 1, "thread-id": 0 } }
+#or qemu monitor
+# device_add host-x86_64-cpu,id=core1,socket-id=0,core-id=1,thread-id=0
+# device_add host-x86_64-cpu,id=core2,socket-id=0,core-id=2,thread-id=0 etc.
+#	-device qemu-xhci,id=myusb1 -device usb-host,bus=myusb1.0,vendorid=0x047f,productid=0x0127 \
+#(qemu) system_powerdown #acpi powerdown
+#xfreerdp -u:mhs -v:192.168.1.170 -size:1366x768 -bpp:8 -compression -network:modem -gfx:AVC444 -themes -wallpaper -fonts -window-drag -menu-anims -aero -async-input -async-update -offscreen-cache -glyph-cache -gdi:sw -smart-sizing -frame-ack:0 -multitransport -fast-path -decorations -bitmap-cache
+#-device qemu-xhci,id=my_usb1 -device usb-host,hostbus=1,hostport=9 \ #give entire usb port to qemu. find bus/port w' 
+#watch -n 1 lsusb -t
+#ls /sys/bus/usb/devices/1-9  #hostbus 1, hostport 9
+
+
+# Main execution
+main() {
+    configure_system
+    manage_tpm
+
+cat << EOF
+    VM configuration is ready. Use 'spicy -h <host_ip> -p 5900' to connect.
+
+    Then return to qemu monitor and start the VM:
+    (qemu) c
+
+    Don't shutdown: do a Suspend:
+    (qemu) s
+    (qemu) migrate "exec:lzop -c > vmstate.lzop"
+    (qemu) quit
+
+EOF
+
+    run_qemu "$@"
+}
+
+# Reset CPU governor on exit
+reset_cpu_governor() {
+    for cpu in $(echo $CPU_PINS | tr ',' ' '); do
+        [ -d "/sys/devices/system/cpu/cpu${cpu}" ] && echo powersave > /sys/devices/system/cpu/cpu${cpu}/cpufreq/scaling_governor || echo "CPU $cpu not found."
+    done
+}
+
+# Trap for cleanup on exit
+trap reset_cpu_governor EXIT
+
+# Run main function with arguments
+main "$@"
