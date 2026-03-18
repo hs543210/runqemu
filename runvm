@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+cd "$SCRIPT_DIR"
+
+# shellcheck source=./common.sh
+source "$SCRIPT_DIR/common.sh"
+
+TARGET=""
+GUEST=""
+MODE="run"
+EXTRA_ARGS=()
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./runvm -t TARGET -g GUEST [-i] [-- extra qemu args]
+
+Options:
+  -t TARGET   Host/arch target, e.g. linux-amd64 or macos-arm64
+  -g GUEST    Guest name, e.g. win11, debian, fedora
+  -i          Install mode
+  -h          Help
+
+Examples:
+  ./runvm -t linux-amd64 -g win11
+  ./runvm -t linux-amd64 -g win11 -i
+  ./runvm -t macos-arm64 -g debian
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -t|--target)
+      [[ $# -ge 2 ]] || die "missing value for $1"
+      TARGET="$2"
+      shift 2
+      ;;
+    -g|--guest)
+      [[ $# -ge 2 ]] || die "missing value for $1"
+      GUEST="$2"
+      shift 2
+      ;;
+    -i|--install)
+      MODE="install"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      if [[ $# -gt 0 ]]; then
+        EXTRA_ARGS=("$@")
+      fi
+      break
+      ;;
+    *)
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+[[ -n "$TARGET" ]] || die "missing -t/--target"
+[[ -n "$GUEST" ]] || die "missing -g/--guest"
+
+BASE_CFG="${SCRIPT_DIR}/${TARGET}.base.cfg"
+BASE_INST_CFG="${SCRIPT_DIR}/${TARGET}.base.inst.cfg"
+GUEST_CFG="${SCRIPT_DIR}/${TARGET}.${GUEST}.cfg"
+GUEST_INST_CFG="${SCRIPT_DIR}/${TARGET}.${GUEST}.inst.cfg"
+HOST_HELPER="${SCRIPT_DIR}/host-${TARGET}.sh"
+
+require_file "$BASE_CFG"
+require_file "$GUEST_CFG"
+require_file "$HOST_HELPER"
+
+if [[ "$MODE" == "install" ]]; then
+  require_file "$BASE_INST_CFG"
+  require_file "$GUEST_INST_CFG"
+fi
+
+# shellcheck source=/dev/null
+source "$HOST_HELPER"
+
+CONFIG_FILES=("$BASE_CFG" "$GUEST_CFG")
+if [[ "$MODE" == "install" ]]; then
+  CONFIG_FILES=("$BASE_CFG" "$BASE_INST_CFG" "$GUEST_CFG" "$GUEST_INST_CFG")
+fi
+
+log "target: $TARGET"
+log "guest:  $GUEST"
+log "mode:   $MODE"
+log "configs:"
+for cfg in "${CONFIG_FILES[@]}"; do
+  log "  - $(basename "$cfg")"
+done
+
+if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+  host_run_vm "$TARGET" "$GUEST" "$MODE" "${CONFIG_FILES[@]}" -- "${EXTRA_ARGS[@]}"
+else
+  host_run_vm "$TARGET" "$GUEST" "$MODE" "${CONFIG_FILES[@]}" --
+fi
+
